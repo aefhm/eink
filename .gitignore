@@ -9,6 +9,7 @@ build/
 *.hex
 
 # artifact
+generated_images/
 current.sp6
 
 # macOS

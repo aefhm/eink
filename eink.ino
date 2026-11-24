@@ -5,6 +5,7 @@
 #include <HTTPClient.h>
 #include <esp_heap_caps.h>
 #include <esp_sleep.h>
+#include <esp_attr.h>
 #include <driver/gpio.h>
 #include <time.h>
 #include "config.h"
@@ -16,6 +17,7 @@ constexpr size_t FRAME_BYTES = 1200UL * 1600UL / 2;
 constexpr uint32_t WIFI_TIMEOUT_MS = 25000;
 constexpr uint32_t DOWNLOAD_TIMEOUT_MS = 75000;
 static uint8_t *frame = nullptr;
+RTC_DATA_ATTR static char displayedETag[128] = {};
 
 static void powerOffPanel() {
   DEV_Module_Exit();
@@ -78,7 +80,7 @@ static bool connectWiFi() {
   return true;
 }
 
-static bool downloadFrame() {
+static bool downloadFrame(String &responseETag) {
   WiFiClientSecure tls;
   tls.setCACert(ROOT_CA);
   tls.setHandshakeTimeout(15);
@@ -91,8 +93,18 @@ static bool downloadFrame() {
   if (!http.begin(tls, IMAGE_URL)) return false;
   http.addHeader("Cache-Control", "no-cache");
   FrameLog.println("Downloading image over HTTPS...");
+  const char *headers[] = {"ETag"};
+  http.collectHeaders(headers, 1);
+  if (displayedETag[0] != '\0') {
+    http.addHeader("If-None-Match", displayedETag);
+  }
   const int status = http.GET();
   const int size = http.getSize();
+  if (status == HTTP_CODE_NOT_MODIFIED) {
+    FrameLog.println("Image unchanged; skipping refresh.");
+    http.end();
+    return false;
+  }
   if (status != HTTP_CODE_OK || size != static_cast<int>(FRAME_BYTES)) {
     FrameLog.printf("Rejected response: HTTP %d, bytes %d (expected %u)\n",
                   status, size, static_cast<unsigned>(FRAME_BYTES));
@@ -121,6 +133,7 @@ static bool downloadFrame() {
         millis() - lastData >= 10000) break;
     delay(1);
   }
+  responseETag = http.header("ETag");
   http.end();
   if (received != FRAME_BYTES) {
     FrameLog.printf("Incomplete download: %u bytes; keeping existing picture.\n",
@@ -154,7 +167,8 @@ static void rotate180() {
   }
 }
 
-static void renderFrame() {
+static void renderFrame(const String &responseETag) {
+  displayedETag[0] = '\0';
   if (ROTATE_180) rotate180();
   // Power the display only after a complete, validated download.
   DEV_Module_Init();
@@ -165,6 +179,9 @@ static void renderFrame() {
   if (EPD_13IN3E_Ok()) {
     EPD_13IN3E_Sleep();
     FrameLog.println("Refresh complete.");
+    if (responseETag.length() < sizeof(displayedETag)) {
+      responseETag.toCharArray(displayedETag, sizeof(displayedETag));
+    }
   } else {
     FrameLog.println("Panel BUSY timeout; check display connection and power.");
   }
@@ -172,6 +189,7 @@ static void renderFrame() {
 }
 
 void setup() {
+  String responseETag;
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(static_cast<gpio_num_t>(EPD_PWR_PIN));
   gpio_hold_dis(static_cast<gpio_num_t>(EPD_RST_PIN));
@@ -193,10 +211,10 @@ void setup() {
     FrameLog.println("Frame allocation failed.");
     sleepUntilNextHour();
   }
-  if (!connectWiFi() || !downloadFrame()) sleepUntilNextHour();
+  if (!connectWiFi() || !downloadFrame(responseETag)) sleepUntilNextHour();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
-  renderFrame();
+  renderFrame(responseETag);
   sleepUntilNextHour();
 }
 
