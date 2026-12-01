@@ -1,30 +1,29 @@
-# Hourly Waveshare R2 frame
+# Hourly e-paper frame from R2
 
-Replacement Arduino sketch for the **Waveshare ESP32-S3-ePaper-13.3E6** all-in-one board. This is reconstructed source, not the original recovered program.
+Arduino firmware for the **Seeed XIAO ePaper Display Board EE02** and
+**T133A01 13.3-inch Spectra 6 panel**. It checks a Cloudflare R2 image
+about once an hour and skips the panel refresh when R2 reports no change.
 
 ## Setup
 
-1. Keep this entire folder together. Open `eink.ino` in Arduino IDE.
-2. Install **esp32 by Espressif Systems, version 3.2.0** in Boards Manager. No additional libraries are needed.
-3. For a fresh checkout, copy `config.example.h` to `config.h`. Existing local settings are preserved and excluded from Git. Edit `config.h`: enter your 2.4 GHz Wi-Fi name and password. The supplied R2 URL is already configured.
-4. Select **ESP32S3 Dev Module** and these Tools settings, following Waveshare's example configuration:
+1. Install **esp32 by Espressif Systems** in Arduino IDE. The local
+   toolchain uses version **3.3.12**.
+2. Install [Seeed_GFX2](https://github.com/Seeed-Studio/Seeed_GFX2) in
+   your Arduino sketchbook’s `libraries` folder and restart Arduino IDE.
+3. Copy `config.example.h` to `config.h`. Set your 2.4 GHz Wi-Fi
+   credentials and replace `IMAGE_URL` with the direct HTTPS URL of
+   your R2 object. Keep `config.h` out of Git.
+4. Open `eink.ino`. Select **XIAO_ESP32S3**, set **PSRAM** to
+   **OPI PSRAM**, and enable **USB CDC On Boot** for USB serial logs.
+   Select the board’s port and upload.
+5. Open Serial Monitor at **115200 baud**. A successful update prints
+   `Refresh complete.` followed by `Sleeping for ... seconds`.
 
-   | Setting | Value |
-   | --- | --- |
-   | USB CDC On Boot | Enabled |
-   | Flash Size | 32MB (256Mb) |
-   | Partition Scheme | 32M Flash (4.8MB APP/22MB FATFS) |
-   | PSRAM | OPI PSRAM |
-   | Flash Mode | QIO 80MHz |
-   | Upload Mode | UART0 / Hardware CDC |
+## Image format
 
-5. Select the connected board's port, then upload. Open Serial Monitor at **115200 baud** for status. Uploading replaces its existing firmware; back it up first if you want to preserve it.
-
-If the module printed on your physical board is a different revision (for example N16R8 rather than N32R16V), match its flash/PSRAM settings instead. The current Waveshare documentation contains both module descriptions.
-
-## Image and rotation
-
-The supplied `current.sp6` endpoint was fetched and inspected. It contains **960,000 bytes**, with no header: **1200 columns × 1600 rows**, two pixels per byte, left pixel in the high nibble. The replacement image is the portrait LLM reading list. Every pixel uses a supported panel color:
+Upload a headerless **1200 × 1600 portrait** image of exactly
+**960,000 bytes**. Each byte holds two 4-bit pixels, with the left
+pixel in the high nibble.
 
 | Nibble | Color |
 | --- | --- |
@@ -35,38 +34,28 @@ The supplied `current.sp6` endpoint was fetched and inspected. It contains **960
 | 5 | Blue |
 | 6 | Green |
 
-The default sends those portrait pixels directly to the official panel driver, without an extra rotation. If the picture is upside down on the mounted frame, set `ROTATE_180 = true` in `config.h`. Physical mounting must be checked on your board; it cannot be determined from the URL alone. A landscape or PNG replacement must be converted to this exact native pixel layout before uploading to R2. This sketch does not decode PNG or discover a URL from a bucket listing.
+The sketch validates these codes and translates them to the Seeed_GFX2
+palette. It does not decode PNG or JPEG. If the mounted image is upside
+down, set `ROTATE_180 = true` in `config.h`.
 
-## Hourly operation
+## Refresh and sleep
 
-Each boot or timer wake connects to Wi-Fi, synchronizes time for HTTPS certificate verification, downloads and validates the whole file into PSRAM, shuts down Wi-Fi, refreshes the display, and powers down the panel. ESP32 deep sleep keeps the timer running. The next wake is scheduled for approximately one hour after the start of the current wake, subtracting download/refresh time. This is an interval schedule, not alignment to the top of the clock hour.
+On each wake, the board checks R2 over HTTPS. If it has an ETag from
+the last successful refresh, it sends `If-None-Match`. An HTTP `304`
+skips the refresh; an HTTP `200` must contain a complete, valid frame
+before the display is updated. The client does not follow redirects.
 
-Every successful hourly fetch triggers a display refresh, including unchanged images. Failed Wi-Fi, TLS, HTTP, size, pixel validation, or incomplete download leaves the existing picture and returns to sleep. Panel BUSY waits have a two-minute timeout per stage to prevent an indefinite battery drain; a power or display fault during an actual refresh can still interrupt the picture.
+Download failures leave the existing picture alone. A failed panel
+refresh can interrupt the picture, so the firmware clears the saved
+ETag and retries on the next wake.
 
-The client verifies HTTPS against the bundled ISRG Root X1/X2 certificates. It requires HTTP 200 and Content-Length 960000, and does not follow redirects. If R2 changes its certificate authority, update `RootCA.h` with the relevant trusted root.
+The panel powers down before deep sleep. `REFRESH_SECONDS` defaults
+to `3600`, measured approximately from one wake to the next, not
+aligned to the clock hour.
 
-Battery operation requires power to remain present while the ESP32 sleeps. If a USB power bank switches off at low current, the board cannot wake itself until power returns; use an always-on pack or a suitable battery on the board's battery connector. Actual sleep current and battery life require measurement on your hardware.
+## Hardware check
 
-## Driver provenance
-
-Bundled `DEV_Config.*` and `EPD_13in3e.*` come from [Waveshare's official examples](https://github.com/waveshareteam/ESP32-S3-ePaper-13.3E6), commit `f8e9456bd1ca520f638786142fc17a74154f4e05`, directory `example/Arduino-3.2.0/examples/03_E-Paper_Example`. Original notices and the upstream license are included. Local changes to the panel driver add bounded BUSY waits, refresh status, and a wait for power-off to finish. Pin assignments and register initialization remain from the official example.
-
-[Waveshare Arduino setup](https://docs.waveshare.com/ESP32-S3-ePaper-13.3E6/Arduino) · [ISRG root certificates](https://letsencrypt.org/certificates/)
-
-## Validation
-
-See `VALIDATION.md` for compilation and data checks. The user confirmed the local color-band test and R2 fetch mode work. Hourly timer wake and battery current still require validation on the board.
-
-## Production configuration
-
-Development color-band and five-second fetch loops have been removed. REFRESH_SECONDS is 3600. The frame wakes, connects to Wi-Fi, fetches and validates the image, refreshes the panel, powers down Wi-Fi and the panel, and returns to deep sleep. Successful hourly fetches refresh even unchanged images. Failed downloads retain the previous picture and return to sleep.
-
-Logs remain available at 115200 baud on UART0 through the USB bridge and native USB when connected. The startup marker is `Hourly EINK frame starting`. A serial monitor is not required for operation.
-
-## Final battery check
-
-Upload the updated eink.ino. Confirm the image appears and the monitor prints `Refresh complete.` then `Sleeping for ... seconds` (slightly less than 3600). Leave it powered and confirm another wake about one hour later. Repeat on battery with USB disconnected. If a USB power bank cuts power at low current, the board cannot wake until power returns.
-
-## Committing
-
-Commit the sketch, driver files, FrameConsole files, RootCA.h, config.example.h, .gitignore, and documentation. Keep config.h and compiled binaries local because they contain Wi-Fi settings. No Git repository or commit was created by this task.
+After the first successful refresh, leave the R2 object unchanged and
+look for `Image unchanged; skipping refresh.` on a later wake. Repeat
+on battery with USB disconnected. A USB power bank that shuts off at
+low current will prevent the board from waking.
